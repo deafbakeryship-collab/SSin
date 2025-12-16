@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>手機數據採集器 (離線測試版)</title>
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.0.4/dist/jsQR.min.js"></script>
+    <style>
+        /* 基礎樣式，適合手機觸控 */
+        body { 
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+            margin: 0; 
+            padding: 15px; 
+            background-color: #2c3855; 
+            color: #e6e6e6; 
+        }
+        .container { max-width: 600px; margin: 0 auto; }
+        h2 { border-bottom: 2px solid #4a5d85; padding-bottom: 5px; color: #ffc107; }
+        
+        #video-stream { 
+            width: 100%; 
+            border: 3px solid #007bff; 
+            border-radius: 8px; 
+            display: block; 
+            margin-bottom: 15px;
+        }
+        /* 畫布用於背景處理，故隱藏 */
+        #scan-canvas, #photo-canvas { display: none; } 
+
+        /* 按鈕風格 */
+        button { 
+            padding: 12px; 
+            margin-top: 10px; 
+            width: 100%; 
+            border: none; 
+            border-radius: 5px; 
+            font-weight: bold; 
+            transition: background-color 0.3s;
+        }
+        #start-btn { background-color: #17a2b8; color: white; }
+        #capture-btn { background-color: #28a745; color: white; }
+        #output-btn { background-color: #007bff; color: white; }
+        button:disabled { background-color: #495057; color: #a9b5c7; cursor: not-allowed; }
+
+        /* 資訊顯示 */
+        #status-message { padding: 10px; background-color: #3d4a6a; border-radius: 4px; margin-bottom: 15px; font-size: 0.9em; }
+        #order-display { padding: 10px; background-color: #556891; border-radius: 4px; margin-bottom: 15px; min-height: 40px; }
+        #photo-preview { margin-top: 15px; display: flex; flex-wrap: wrap; gap: 8px; border: 1px dashed #a9b5c7; padding: 10px; border-radius: 6px; }
+        #photo-preview img { width: 60px; height: 45px; object-fit: cover; border: 2px solid #ffc107; border-radius: 4px; }
+        
+        /* 輸出結果區 */
+        #output-area { 
+            margin-top: 20px; 
+            padding: 15px; 
+            background-color: #3d4a6a; 
+            border-radius: 8px; 
+            display: none; 
+        }
+        #json-output { 
+            width: 100%; 
+            height: 150px; 
+            border: 1px solid #556891; 
+            background-color: #2c3855; 
+            color: #e6e6e6; 
+            padding: 10px; 
+            box-sizing: border-box; 
+        }
+        #copy-btn { margin-top: 10px; background-color: #dc3545; color: white; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h2>📱 手機採集端 (離線測試)</h2>
+        <p id="status-message">請點擊 **[啟動相機]**，讓手機鏡頭準備掃描。</p>
+        
+        <button id="start-btn" onclick="startProcess()">▶ 啟動相機</button>
+
+        <h3>1. 訂單資訊 (QR Code 掃描)</h3>
+        <div id="order-display">等待掃描 QR Code...</div>
+        
+        <h3>2. 影像證據採集</h3>
+        <video id="video-stream" autoplay playsinline></video>
+        <canvas id="scan-canvas"></canvas>
+        <canvas id="photo-canvas"></canvas>
+
+        <button id="capture-btn" disabled onclick="capturePhoto()">📸 拍攝照片 (0)</button>
+        
+        <h4>已拍攝預覽:</h4>
+        <div id="photo-preview"></div>
+        
+        <button id="output-btn" disabled onclick="outputData()">📦 輸出數據包 (複製)</button>
+
+        <div id="output-area">
+            <h4>請複製以下 JSON 數據：</h4>
+            <textarea id="json-output" readonly></textarea>
+            <button id="copy-btn" onclick="copyToClipboard()">📋 一鍵複製</button>
+            <p style="color:#ffc107; font-size:0.8em;">複製後請將此數據貼入您電腦主機系統的**匯入功能**進行測試。</p>
+        </div>
+
+    </div>
+
+    <script>
+        // --- 變數定義 ---
+        const video = document.getElementById('video-stream');
+        const scanCanvas = document.getElementById('scan-canvas');
+        const photoCanvas = document.getElementById('photo-canvas');
+        const startBtn = document.getElementById('start-btn');
+        const captureBtn = document.getElementById('capture-btn');
+        const outputBtn = document.getElementById('output-btn');
+        const orderDisplay = document.getElementById('order-display');
+        const statusMessage = document.getElementById('status-message');
+        const photoPreview = document.getElementById('photo-preview');
+        const jsonOutput = document.getElementById('json-output');
+        const outputArea = document.getElementById('output-area');
+
+        let stream = null;
+        let scanning = false;
+        let scannedData = null; 
+        let photoEvidence = []; 
+
+        // --- A. 核心函式：啟動/停止相機 (使用手機後鏡頭) ---
+        function startProcess() {
+            if (stream) { 
+                stream.getTracks().forEach(track => track.stop());
+                stream = null;
+                scanning = false;
+                startBtn.textContent = '▶ 啟動相機';
+                captureBtn.disabled = true;
+                outputArea.style.display = 'none';
+                statusMessage.textContent = '相機已停止。';
+                return;
+            }
+
+            statusMessage.textContent = '載入中... 請允許相機權限。';
+            
+            navigator.mediaDevices.getUserMedia({ 
+                video: { facingMode: "environment" }, 
+                audio: false 
+            })
+            .then(function(s) {
+                stream = s;
+                video.srcObject = stream;
+                video.onloadedmetadata = function() {
+                    video.play();
+                    scanning = true;
+                    startBtn.textContent = '◼ 停止相機';
+                    statusMessage.textContent = '✅ 相機已啟動。請將 QR Code 置於鏡頭前。';
+                    requestAnimationFrame(tick); // 開始掃描循環
+                };
+            })
+            .catch(function(err) {
+                statusMessage.innerHTML = `<span style="color:#dc3545;">❌ 無法啟動鏡頭: ${err.name} - 請檢查權限。</span>`;
+            });
+        }
+
+        // --- B. 核心函式：連續掃描 QR Code ---
+        function tick() {
+            if (!scanning || !video.readyState) { return; }
+            if (video.videoWidth === 0 || video.videoHeight === 0) {
+                 requestAnimationFrame(tick);
+                 return;
+            }
+
+            scanCanvas.width = video.videoWidth;
+            scanCanvas.height = video.videoHeight;
+            let ctx = scanCanvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, scanCanvas.width, scanCanvas.height);
+            
+            const imageData = ctx.getImageData(0, 0, scanCanvas.width, scanCanvas.height);
+            const code = jsQR(imageData.data, imageData.width, imageData.height);
+
+            if (code) {
+                if (code.data !== scannedData) {
+                    scannedData = code.data; 
+                    handleScanSuccess(scannedData);
+                }
+            } else {
+                if (!scannedData) {
+                    orderDisplay.innerHTML = '請將 QR Code 置於鏡頭前進行掃描...';
+                    captureBtn.disabled = true;
+                    outputBtn.disabled = true;
+                }
+            }
+
+            requestAnimationFrame(tick);
+        }
+
+        function handleScanSuccess(data) {
+            photoEvidence = []; // 掃描新單號，清空舊照片
+            photoPreview.innerHTML = '';
+            
+            const details = data.split('|');
+            const orderId = details[0];
+
+            orderDisplay.innerHTML = `<strong>訂單編號:</strong> ${orderId}<br><strong>完整數據:</strong> ${data}`;
+            statusMessage.textContent = '✅ QR Code 掃描成功！請開始拍攝證據照片。';
+            
+            captureBtn.disabled = false;
+            captureBtn.textContent = '📸 拍攝照片 (0)';
+            outputBtn.disabled = true;
+            outputArea.style.display = 'none';
+        }
+
+        // --- C. 影像擷取與 Base64 轉換 ---
+        function capturePhoto() {
+            if (!scannedData || !stream) { return; }
+            
+            photoCanvas.width = video.videoWidth;
+            photoCanvas.height = video.videoHeight;
+            const context = photoCanvas.getContext('2d');
+            context.drawImage(video, 0, 0, photoCanvas.width, photoCanvas.height);
+            
+            // 將影像轉換為 Base64 (使用較低品質 0.5，減少複製時的字元量)
+            const dataURL = photoCanvas.toDataURL('image/jpeg', 0.5); 
+            
+            photoEvidence.push(dataURL);
+            updatePhotoPreview(); 
+            
+            // 視覺回饋
+            video.style.opacity = '0.5';
+            setTimeout(() => { video.style.opacity = '1'; }, 100);
+            
+            outputBtn.disabled = !(scannedData && photoEvidence.length > 0);
+            outputArea.style.display = 'none'; // 拍新照時隱藏舊輸出
+        }
+        
+        function updatePhotoPreview() {
+            photoPreview.innerHTML = photoEvidence.map((url, i) => 
+                `<img src="${url}" alt="證據照片 ${i+1}">`
+            ).join('');
+            captureBtn.textContent = `📸 拍攝照片 (${photoEvidence.length})`;
+        }
+
+        // --- D. 數據包輸出 (JSON 格式) ---
+        function outputData() {
+            if (!scannedData || photoEvidence.length === 0) {
+                alert('請先掃描 QR Code 並拍攝照片。');
+                return;
+            }
+
+            const record = {
+                id: Date.now(), // 使用時間戳作為唯一 ID
+                orderId: scannedData.split('|')[0],
+                fullDetails: scannedData,
+                date: new Date().toLocaleString('zh-TW'),
+                photos: photoEvidence // 包含所有 Base64 數據
+            };
+
+            // 將單筆紀錄放入陣列中，以符合電腦系統的匯入格式
+            const outputArray = [record];
+            const jsonString = JSON.stringify(outputArray, null, 2);
+
+            jsonOutput.value = jsonString;
+            outputArea.style.display = 'block';
+        }
+
+        // --- E. 複製到剪貼簿 (手機優化) ---
+        function copyToClipboard() {
+            jsonOutput.select(); // 選取文字區域的內容
+            try {
+                // 嘗試使用現代的 Clipboard API
+                navigator.clipboard.writeText(jsonOutput.value).then(function() {
+                    alert('✅ JSON 數據已成功複製到剪貼簿！');
+                }, function(err) {
+                    // 如果失敗，退回使用舊的 document.execCommand
+                    document.execCommand('copy');
+                    alert('✅ JSON 數據已複製！(請手動檢查剪貼簿)');
+                });
+            } catch (err) {
+                // 最終退回
+                document.execCommand('copy');
+                alert('✅ JSON 數據已複製！(請手動檢查剪貼簿)');
+            }
+        }
+    </script>
+</body>
+</html>
